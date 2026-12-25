@@ -101,6 +101,41 @@ It is glue over the existing API, so it needs no extra service state:
 the joint names and parent table are stored in the `.npz` at generation time, so
 replaying a clip never reloads the model.
 
+### Live viewer injection (direct into a running `viser` session)
+
+Instead of generating `.npz` files and manually loading them into
+`scripts/visualize.py`, keep a persistent `viser` viewer open and let the
+Director service push motion straight into it over a binary WebSocket stream
+(`WS /live`) with no file round-trip:
+
+```bash
+# 1. On the ARDY host (inside ~/ardy's venv, alongside service.py on :9600):
+cd ~/ardy && source venv/bin/activate
+python /path/to/ardy-director/scripts/live_viewer.py \
+  --director http://localhost:9600 \
+  --port 2334
+```
+
+Open `http://<ARDY-host>:2334` once — the avatar stands ready in its colored
+skinned mesh (`Character.set_pose` updates `skinned_mesh.vertices` in place, so
+`CoreSkin`, `SOMASkin`, and custom flat-color avatar rigs stay intact). If the
+viewer runs on another machine that has ARDY's visualization deps, point it at
+the service with `--director http://192.168.0.136:9600` (add `--replay-last` to
+immediately play the latest cached clip on connect, or `--no-loop` to hold the
+final pose between prompts).
+
+Every `POST /generate` and `POST /choreograph` call (via MCP, HTTP, or `/ui/`)
+broadcasts raw `float32` joint positions and rotations from memory before saving
+to disk. For multi-beat `/choreograph` calls, **beat 0 streams to the viewer as
+soon as it finishes denoising** while beats `1..N-1` continue generating and
+append seamlessly in the background, keeping time-to-first-motion sub-second.
+
+| Route | Purpose |
+| --- | --- |
+| `WS /live` | binary `.npz` live motion stream (`?replay_last=1` replays the latest clip on connect) |
+| `GET /live/status` | connected viewer count + last injected `tag` and prompt |
+| `POST /live/inject/{tag}` | re-inject any saved `<tag>.npz` into running viewers without regenerating |
+
 ## MCP tools
 
 | Tool | Purpose |
@@ -109,6 +144,8 @@ replaying a clip never reloads the model.
 | `ardy_choreograph` | A prompt sequence stitched into one continuous clip. |
 | `ardy_list_models` | List motion models (core vs G1). |
 | `ardy_status` | Service health: device, loaded models, encoder link. |
+| `ardy_live_status` | Connected live `viser` viewer count and last injected clip. |
+| `ardy_inject_clip` | Push a saved clip `tag` straight into running live `viser` viewers. |
 
 ## Prompt library
 

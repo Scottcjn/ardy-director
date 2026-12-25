@@ -106,5 +106,22 @@ def ardy_status() -> str:
                            "hint": f"Is the control service up at {DIRECTOR_URL}?"})
 
 
+@mcp.tool()
+def ardy_live_status() -> str:
+    """Check connected live viser viewer sessions and the last injected motion clip."""
+    try:
+        r = requests.get(f"{DIRECTOR_URL}/live/status", timeout=15)
+        return json.dumps(r.json(), indent=2)
+    except Exception as e:
+        return json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}",
+                           "hint": f"Is the control service up at {DIRECTOR_URL}?"})
+
+
+@mcp.tool()
+def ardy_inject_clip(tag: str) -> str:
+    """Push an existing generated clip (`tag`) straight into all running live viser viewers."""
+    return json.dumps(_post(f"/live/inject/{tag}", {}), indent=2)
+
+
 if __name__ == "__main__":
     mcp.run()
