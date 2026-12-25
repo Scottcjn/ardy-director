@@ -17,12 +17,17 @@ Endpoints:
   POST /generate    {prompt,...}    -> one clip from one prompt
   POST /choreograph {steps:[...]}   -> one clip stitched from a prompt sequence
   GET  /motion/{tag}                -> a generated clip as JSON for the web viewport
+  WS   /live                        -> binary .npz live stream for a running viser viewer
+  GET  /live/status                 -> connected live viewer count + last injected clip
+  POST /live/inject/{tag}           -> push an existing clip straight into live viewers
   GET  /ui/                         -> single-page prompting UI (static)
 
 Motion is written as ARDY-native .npz under OUTPUT_DIR and the path is returned,
 so ARDY's own viewer (scripts/visualize.py) can load it. The same .npz is
 replayed in the browser by /ui via /motion/{tag}.
 """
+import asyncio
+import inspect
 import os
 import threading
 import time
@@ -30,7 +35,7 @@ import uuid
 
 import numpy as np
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -39,6 +44,7 @@ from ardy.model.load_model import load_model, load_text_encoder
 from ardy.model.registry import resolve_model_name
 from ardy.postprocess import post_process_motion
 
+from director_service.live import LiveViewerHub, pack_live_npz_file
 from director_service.web import WEB_DIR, motion_payload, npz_path_for
 
 OUTPUT_DIR = os.environ.get("DIRECTOR_OUTPUT_DIR", os.path.expanduser("~/ardy/outputs/director"))
@@ -48,6 +54,7 @@ DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 app = FastAPI(title="ARDY Director", version="0.1.0")
+live_hub = LiveViewerHub()
 
 # --- lazily-loaded, cached model registry (shared text encoder) --------------
 _lock = threading.Lock()
@@ -144,6 +151,18 @@ def _save_npz(motion, fps, text, tag, joint_names=None, joint_parents=None, seam
     return path
 
 
+def _invoke_save_npz(motion, fps, text, tag, **kwargs):
+    """Call `_save_npz`, tolerating 4-arg test stubs that predate topology kwargs."""
+    params = inspect.signature(_save_npz).parameters.values()
+    accepts_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name in kwargs
+        for p in params
+    )
+    if accepts_kw:
+        return _save_npz(motion, fps, text, tag, **kwargs)
+    return _save_npz(motion, fps, text, tag)
+
+
 # --- request models ----------------------------------------------------------
 class GenerateReq(BaseModel):
     prompt: str
@@ -178,6 +197,7 @@ def health():
         "encoder_loaded": _text_encoder is not None,
         "models_loaded": list(_models.keys()),
         "output_dir": OUTPUT_DIR,
+        "live_viewers": live_hub.viewer_count,
     }
 
 
@@ -200,9 +220,15 @@ def generate(req: GenerateReq):
                                 req.cfg_weight, req.seed, np.deg2rad(req.heading_deg), hist)
         names, parents = _skeleton_topology(model)
         tag = f"gen_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        path = _save_npz(motion, fps, req.prompt, tag, joint_names=names, joint_parents=parents)
+        # Push straight from memory to any running viser viewer before touching disk.
+        live_sent = live_hub.publish_motion(
+            motion, fps=fps, text=req.prompt, tag=tag, model=resolved,
+            append=False, joint_names=names, joint_parents=parents,
+        )
+        path = _invoke_save_npz(motion, fps, req.prompt, tag, joint_names=names, joint_parents=parents)
         return {"ok": True, "model": resolved, "fps": int(fps), "frames": num_frames,
-                "duration_s": req.duration, "npz": path, "tag": tag, "prompt": req.prompt}
+                "duration_s": req.duration, "npz": path, "tag": tag, "prompt": req.prompt,
+                "live_viewers": live_sent}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
@@ -231,6 +257,9 @@ def choreograph(req: ChoreographReq):
         heading_rad = 0.0
         labels = []
         seams, frame = [], 0  # frame index where each new step begins (for UI markers)
+        names, parents = _skeleton_topology(model)
+        tag = f"choreo_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        live_sent = 0
         for i, st in enumerate(req.steps):
             nf = int(st.duration * fps)
             seed_i = None if req.seed is None else req.seed + i
@@ -255,16 +284,30 @@ def choreograph(req: ChoreographReq):
             if i > 0:
                 seams.append(frame)
             frame += int(rp.shape[0])
+            # Stream each beat as soon as it comes off the denoiser so a live viser
+            # session starts playing beat 0 immediately while beats 1..N-1 generate.
+            live_sent = max(
+                live_sent,
+                live_hub.publish_motion(
+                    m, fps=fps, text=st.prompt, tag=tag, model=resolved,
+                    append=(i > 0), segment_index=i, total_segments=len(req.steps),
+                    joint_names=names, joint_parents=parents,
+                    cache_last=(len(req.steps) == 1),
+                ),
+            )
 
         motion = {k: np.concatenate(v, axis=0) for k, v in acc.items() if v}
-        names, parents = _skeleton_topology(model)
-        tag = f"choreo_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        path = _save_npz(motion, fps, " | ".join(labels), tag,
-                         joint_names=names, joint_parents=parents, seam_frames=seams)
+        if len(req.steps) > 1:
+            live_hub.cache_full_clip(
+                motion, fps=fps, text=" | ".join(labels), tag=tag, model=resolved,
+                seam_frames=seams, joint_names=names, joint_parents=parents,
+            )
+        path = _invoke_save_npz(motion, fps, " | ".join(labels), tag,
+                                joint_names=names, joint_parents=parents, seam_frames=seams)
         total = int(sum(int(s.duration * fps) for s in req.steps))
         return {"ok": True, "model": resolved, "fps": int(fps), "frames": total,
                 "segments": len(req.steps), "npz": path, "tag": tag,
-                "seam_frames": seams, "sequence": labels}
+                "seam_frames": seams, "sequence": labels, "live_viewers": live_sent}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
 
@@ -286,6 +329,79 @@ def motion(tag: str, stride: int = 1):
         raise HTTPException(status_code=404, detail=f"no such clip: {tag}")
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/live/status")
+def live_status():
+    """Return how many live viser viewers are connected and the last injected clip."""
+    return {"ok": True, **live_hub.status()}
+
+
+@app.post("/live/inject/{tag}")
+def live_inject(tag: str):
+    """Push an already-saved clip `<tag>.npz` straight into connected live viewers.
+
+    Uses `npz_path_for` so path traversal on `tag` is rejected before touching disk.
+    """
+    path = npz_path_for(OUTPUT_DIR, tag)
+    if path is None:
+        raise HTTPException(status_code=400, detail="invalid tag")
+    try:
+        packet = pack_live_npz_file(path, tag=tag)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"no such clip: {tag}")
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    sent = live_hub.publish_bytes(packet, tag=tag)
+    return {"ok": True, "tag": tag, "live_viewers": sent, "bytes": len(packet)}
+
+
+@app.websocket("/live")
+async def live_stream(ws: WebSocket, replay_last: int = 0):
+    """Binary .npz WebSocket stream for a running viser viewer (`scripts/live_viewer.py`)."""
+    await ws.accept()
+    sub_id, queue = live_hub.subscribe()
+    stop = asyncio.Event()
+
+    async def _reader():
+        try:
+            while not stop.is_set():
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if msg.get("text") == "ping":
+                    await ws.send_text("pong")
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    reader_task = asyncio.create_task(_reader())
+    try:
+        if replay_last:
+            cached = live_hub.last_packet
+            if cached is not None:
+                await ws.send_bytes(cached)
+        while not stop.is_set():
+            get_task = asyncio.create_task(queue.get())
+            stop_task = asyncio.create_task(stop.wait())
+            done, pending = await asyncio.wait(
+                {get_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+            if get_task in done and not get_task.cancelled():
+                await ws.send_bytes(get_task.result())
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        stop.set()
+        reader_task.cancel()
+        live_hub.unsubscribe(sub_id)
 
 
 @app.get("/")
